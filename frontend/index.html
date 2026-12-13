@@ -93,7 +93,7 @@
         <b>Far signal:</b> <span id="far-signal">-</span><br>
         <hr style="margin:5px 0">
         <small><b>Tracker:</b> <span id="tracker-model">-</span></small><br>
-        <small><b>Firmware:</b> <span id="tracker-fw">-</span></small><br>
+        <small><b>Firmware:</b> <span id="tracker-fw">-</span><span id="tracker-fw-update"></span></small><br>
         <small><b>ID:</b> <span id="tracker-id">-</span> | <span id="tracker-name" style="color:#888">-</span></small><br>
         <div id="connection-section" onclick="event.stopPropagation()">
         <small><b>Connection:</b>
@@ -352,6 +352,27 @@
         function fmtScanLeft(s) {
             s = Math.max(0, Math.round(s));
             return Math.floor(s / 60) + ':' + ('0' + (s % 60)).slice(-2);
+        }
+        // Newer stable Meshtastic firmware for the connected radio, from the
+        // once-a-day check in backend/firmware_check.py. Only a link for now.
+        function renderFirmwareUpdate(t) {
+            const el = document.getElementById('tracker-fw-update');
+            if (!el) return;
+            el.textContent = '';
+            const fu = t && t.firmware_update;
+            if (!fu || !fu.newer || !/^https:\/\/github\.com\/meshtastic\//.test(fu.url || '')) return;
+            const short = String(fu.latest).split('.').slice(0, 3).join('.');
+            const how = fu.update_path === 'usb' ? 'Update path for this radio: USB (bootloader drive).'
+                : fu.update_path === 'wifi' ? 'Update path for this radio: Wi-Fi (OTA).'
+                : (fu.reason || '');
+            const a = document.createElement('a');
+            a.href = fu.url;
+            a.target = '_blank';
+            a.rel = 'noopener';
+            a.textContent = ' \u2b06 ' + short + ' available';
+            a.title = 'Latest stable Meshtastic firmware: ' + fu.latest + ', released ' + fu.published + '. ' + how;
+            a.style.cssText = 'color:#16a34a;text-decoration:none;font-weight:600';
+            el.appendChild(a);
         }
         function renderPresetScanBanner() {
             var el = document.getElementById('preset-scan-banner');
@@ -770,6 +791,7 @@
                                     }
                                     document.getElementById('tracker-model').textContent = data.tracker.hw_model || '-';
                                     document.getElementById('tracker-fw').textContent = data.tracker.firmware || '-';
+                                    renderFirmwareUpdate(data.tracker);
                                     document.getElementById('tracker-id').textContent = data.tracker.node_id || '-';
                                     // Pre-fill antenna height from tracker altitude if not manually set
                                     if (!localStorage.getItem('mesh-antenna-height')
@@ -2624,6 +2646,7 @@
             // Tracker info
             document.getElementById('tracker-model').textContent = trackerInfo.hw_model || '-';
             document.getElementById('tracker-fw').textContent = trackerInfo.firmware || '-';
+            renderFirmwareUpdate(trackerInfo);
             document.getElementById('tracker-id').textContent = trackerInfo.node_id || '-';
             const trackerNode = allNodes.find(n => isOwnTracker(n.id))
                 || allNodesNoGps.find(n => isOwnTracker(n.id));

@@ -39,6 +39,7 @@ import tempfile
 import uuid
 import admin_auth   # backend/admin_auth.py, next to this file
 import preset_scan  # backend/preset_scan.py: listen on other LoRa presets, then restore
+import firmware_check  # backend/firmware_check.py: is there newer firmware for the radio?
 import platform
 import meshtastic
 import meshtastic.tcp_interface
@@ -165,6 +166,7 @@ CONFIG_PATH = '/var/www/html/meshpulse/config.json'
 mapper = None
 plugin_manager = None
 PRESET_SCAN = None   # preset_scan.PresetScan, created in main()
+FIRMWARE_CHECK = None   # firmware_check.FirmwareCheck, created in main()
 
 
 def _scan_capturing():
@@ -1592,6 +1594,7 @@ class ListenBasedMapper:
             print(f"[INFO] Local node ID: {node_id}")
             print(f"[INFO] Hardware: {hw_model}, Firmware: {firmware}")
             print(f"[INFO] Channels: {[(c['index'], c['name']) for c in channels]}")
+            self._attach_firmware_update()
 
             return node_id
             
@@ -1610,6 +1613,23 @@ class ListenBasedMapper:
             'tx_power': 27
         }
         return None
+
+    def _attach_firmware_update(self):
+        """Put what backend/firmware_check.py knows about newer firmware for this
+        radio into tracker_info, which every page already receives."""
+        ti = getattr(self, 'tracker_info', None)
+        if not isinstance(ti, dict):
+            return
+        fu = None
+        if FIRMWARE_CHECK is not None:
+            try:
+                fu = FIRMWARE_CHECK.info(ti.get('hw_model'), ti.get('firmware'), self.connection_type)
+            except Exception as e:
+                print(f"[FIRMWARE] {e}")
+        if fu:
+            ti['firmware_update'] = fu
+        else:
+            ti.pop('firmware_update', None)
 
     def calculate_distance(self, lat1, lon1, lat2, lon2):
         """Calculate distance between two points using Haversine formula (returns km)"""
@@ -7682,6 +7702,15 @@ if __name__ == '__main__':
             broadcast=lambda msg: websockets.broadcast(set(connected_clients), safe_json(msg)),
             stats_db_getter=lambda: mapper.stats_db if mapper else None)
         PRESET_SCAN.resume()
+
+        # Once a day: newest stable Meshtastic firmware and which boards it covers.
+        # Only tells the map; nothing is downloaded or flashed. "firmware_check": false
+        # in config.json turns it off.
+        FIRMWARE_CHECK = firmware_check.FirmwareCheck(
+            os.path.join(os.path.dirname(CONFIG_PATH) or '.', 'firmware_check.json'),
+            enabled=lambda: bool((mapper.config if mapper else load_config()).get('firmware_check', True)),
+            on_update=lambda: mapper._attach_firmware_update() if mapper else None)
+        FIRMWARE_CHECK.start()
 
         # Mapper loop with runtime restart support
         _watchdog_started = False
