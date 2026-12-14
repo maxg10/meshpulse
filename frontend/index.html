@@ -395,12 +395,12 @@
             a.title = 'Latest stable Meshtastic firmware: ' + fu.latest + ', released ' + fu.published + '. ' + how;
             a.style.cssText = 'color:#16a34a;text-decoration:none;font-weight:600';
             el.appendChild(a);
-            if (fu.update_path === 'usb' && !(fwState && fwState.active)) {
+            if ((fu.update_path === 'usb' || fu.update_path === 'wifi') && !(fwState && fwState.active)) {
                 const b = document.createElement('button');
                 b.type = 'button';
                 b.className = 'fw-btn';
                 b.textContent = 'Update';
-                b.title = 'Put Meshtastic ' + fu.latest + ' on this radio over USB';
+                b.title = 'Put Meshtastic ' + fu.latest + ' on this radio over ' + (fu.update_path === 'wifi' ? 'Wi-Fi' : 'USB');
                 b.addEventListener('click', openFirmwareDialog);
                 el.appendChild(b);
             }
@@ -458,10 +458,13 @@
             } else {
                 const ul = fwEl('ul');
                 const mb = o.size ? ' (' + Math.round(o.size / 1048576) + ' MB)' : '';
+                const wifi = o.path === 'wifi';
                 ['MeshPulse downloads the package from GitHub' + mb + ' and checks its checksum.',
-                 'It saves the radio’s settings, starts its bootloader and writes the firmware over USB.',
+                 wifi ? 'It saves the radio’s settings and sends the firmware to the radio over Wi-Fi (Meshtastic OTA).'
+                      : 'It saves the radio’s settings, starts its bootloader and writes the firmware over USB.',
                  'About two minutes. The map pauses meanwhile.',
-                 'Keep the radio plugged in and the Raspberry Pi powered until it is done.'
+                 wifi ? 'Keep the radio powered and on Wi-Fi until it is done. If it does not come back, it needs USB and the Meshtastic web flasher, so update a radio you can reach.'
+                      : 'Keep the radio plugged in and the Raspberry Pi powered until it is done.'
                 ].forEach(function (x) { ul.appendChild(fwEl('li', x)); });
                 box.appendChild(ul);
             }
@@ -501,6 +504,7 @@
                 downloading: 'downloading ' + to + pct, preparing: 'checking the package',
                 backup: 'saving the radio’s settings', dfu: 'starting the radio’s bootloader',
                 writing: 'writing ' + to + ' to the radio' + pct, rebooting: 'the radio is restarting',
+                uploading: 'sending ' + to + ' to the radio over Wi-Fi' + pct,
                 verifying: 'checking the new firmware'
             };
             el.textContent = '';
@@ -516,7 +520,8 @@
                 if (st.hint) el.appendChild(fwEl('span', st.hint, 'preset-scan-note'));
             } else {
                 el.appendChild(document.createTextNode('⬆ Firmware update: ' + (steps[st.status] || st.status) + '. '));
-                el.appendChild(fwEl('span', 'Keep the radio plugged in; the map waits until it is back.', 'preset-scan-note'));
+                el.appendChild(fwEl('span', st.path === 'wifi' ? 'Keep the radio powered and on Wi-Fi; the map waits until it is back.'
+                    : 'Keep the radio plugged in; the map waits until it is back.', 'preset-scan-note'));
             }
             if (!st.active) {
                 const x = fwEl('button', '×', 'fw-x');

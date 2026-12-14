@@ -7755,7 +7755,8 @@ if __name__ == '__main__':
             if not mapper:
                 return
             old = dict(getattr(mapper, 'tracker_info', None) or {})
-            node_id = mapper.get_local_node_id() if getattr(mapper, 'port', None) else None
+            known = mapper.host if mapper.connection_type == 'tcp' else mapper.port
+            node_id = mapper.get_local_node_id() if known else None
             if node_id:
                 mapper.local_node_id = node_id
                 # Position, battery and radio stats come back with the next packets;
