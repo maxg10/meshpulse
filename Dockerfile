@@ -6,7 +6,8 @@ RUN apt-get update && apt-get install -y \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Python dependencies
-RUN pip install --no-cache-dir meshtastic websockets
+# meshtastic 2.7.11+: radio firmware updates over Wi-Fi (same minimum as install.sh)
+RUN pip install --no-cache-dir "meshtastic>=2.7.11" websockets
 
 # Create directories
 RUN mkdir -p /var/www/html/meshpulse /var/log/lighttpd /var/cache/lighttpd/uploads

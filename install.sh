@@ -64,14 +64,48 @@ else
     MISSING=1
 fi
 
-# Check meshtastic CLI
-if command -v meshtastic &> /dev/null || [ -f ~/.local/bin/meshtastic ]; then
-    MESH_VER=$(meshtastic --version 2>/dev/null || ~/.local/bin/meshtastic --version 2>/dev/null)
+# Check the meshtastic library (its CLI comes with it). MeshPulse needs
+# MESHTASTIC_MIN or newer: radio firmware updates over Wi-Fi came with it.
+# A missing or older one is installed for this user; a newer one is left alone,
+# so an update never brings a surprise release of the library.
+MESHTASTIC_MIN=2.7.11
+mesh_lib_ver() {
+    python3 -c "import importlib.metadata as m; print(m.version('meshtastic'))" 2>/dev/null
+}
+mesh_lib_ok() {
+    python3 - "$MESHTASTIC_MIN" 2>/dev/null <<'PYEOF'
+import importlib.metadata as m, re, sys
+def v(s): return tuple(int(x) for x in re.findall(r'\d+', s)[:3])
+sys.exit(0 if v(m.version('meshtastic')) >= v(sys.argv[1]) else 1)
+PYEOF
+}
+MESH_VER=$(mesh_lib_ver)
+if mesh_lib_ok; then
     echo -e "${GREEN}✅ meshtastic - OK ($MESH_VER)${NC}"
 else
-    echo -e "${RED}❌ meshtastic - NOT FOUND${NC}"
-    echo "   Install with: pip3 install meshtastic --break-system-packages"
-    MISSING=1
+    if [ -n "$MESH_VER" ]; then
+        echo -e "${YELLOW}⬆️  meshtastic $MESH_VER is older than $MESHTASTIC_MIN, updating...${NC}"
+    else
+        echo -e "${YELLOW}📦 meshtastic not found, installing...${NC}"
+    fi
+    # Raspberry Pi OS Bookworm and newer refuse user installs without this flag;
+    # older pip versions do not know it.
+    PIP_BSP=""
+    if pip3 install --help 2>/dev/null | grep -q -- '--break-system-packages'; then
+        PIP_BSP="--break-system-packages"
+    fi
+    if command -v pip3 &> /dev/null && pip3 install --user --upgrade "meshtastic>=$MESHTASTIC_MIN" $PIP_BSP; then
+        MESH_VER=$(mesh_lib_ver)
+        echo -e "${GREEN}✅ meshtastic - OK ($MESH_VER)${NC}"
+    elif [ -n "$MESH_VER" ]; then
+        echo -e "${YELLOW}⚠️  meshtastic - could not update, keeping $MESH_VER${NC}"
+        echo "   MeshPulse runs with it; radio firmware updates over Wi-Fi need $MESHTASTIC_MIN or newer."
+        echo "   Update later with: pip3 install --user --upgrade \"meshtastic>=$MESHTASTIC_MIN\" $PIP_BSP"
+    else
+        echo -e "${RED}❌ meshtastic - NOT FOUND, and installing it failed${NC}"
+        echo "   Install with: pip3 install --user \"meshtastic>=$MESHTASTIC_MIN\" $PIP_BSP"
+        MISSING=1
+    fi
 fi
 
 # Check websockets library
