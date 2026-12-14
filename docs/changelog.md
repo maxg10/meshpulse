@@ -1,5 +1,37 @@
 # Changelog
 
+## v2.9.10
+- New: Firmware update over Wi-Fi for ESP32 radios connected over TCP, with the
+  same Update button and banner as the USB update. Tested on a Heltec V3,
+  2.7.21 to 2.7.26.
+  - Needs firmware 2.7.18 or newer on the radio (the first with Meshtastic
+    OTA) and the meshtastic library 2.7.11 or newer on the MeshPulse host.
+  - The app image `firmware-<board>-<version>.bin` is taken from the release
+    package (never the `.factory.bin`) and checked: ESP32 image mark, and
+    the chip id must match the board (an ESP32-S3 image only for an
+    ESP32-S3 radio).
+  - MeshPulse lets go of its TCP connection (an ESP32 keeps one client),
+    saves the radio's settings, sends the image with `meshtastic
+    --ota-update` (progress in the banner, stopped after 10 minutes), waits
+    for the radio to come back, then checks its version and settings.
+  - An ESP32 needs a moment after one connection closes before it takes the
+    next: every step waits 10 s for it. Calls that hang are stopped and
+    tried again.
+  - No udev rule and no power check needed: nothing is written on the host,
+    so this works from the Docker image too.
+  - There is no bootloader drive to fall back on. If MeshPulse restarts in
+    the middle, it reports it and points to USB and the web flasher instead
+    of trying again.
+- Change: install.sh installs or updates the meshtastic library to 2.7.11 or
+  newer for the MeshPulse user when it is missing or older, and leaves a
+  newer one alone. If pip fails and an older one is there, MeshPulse keeps
+  running with it (only Wi-Fi updates need the newer one). The Docker image
+  asks for the same minimum.
+- Fix: After a firmware update the listener connected twice (with a
+  "Reconnect requested" traceback in the log). It now connects once.
+- Fix: The version check after an update also reads `--info` when a radio
+  does not answer `--device-metadata` (firmware 2.7.21 on a Heltec V3).
+
 ## v2.9.9
 - New: Firmware check. Once a day MeshPulse asks GitHub for the newest stable
   Meshtastic firmware (alpha builds and revoked releases are skipped) and the
