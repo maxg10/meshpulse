@@ -228,7 +228,7 @@ class FirmwareUpdateTest(unittest.TestCase):
         self.assertEqual(data[:512], b'\0' * 512)                  # the boot sector is left alone
         self.assertTrue(self.si.disconnected)
         self.assertFalse(self.mapper._port_hold.is_set())
-        self.assertTrue(self.mapper._force_reconnect)
+        self.assertFalse(self.mapper._force_reconnect)     # the listener reconnects by itself
         self.assertEqual([c[0] for c in self.fake.calls],
                          ['--export-config', '--enter-dfu', '--device-metadata', '--export-config'])
         self.assertEqual(st['config_changes'], 2)
@@ -464,7 +464,7 @@ class WifiUpdateTest(unittest.TestCase):
         self.assertTrue(self.tcp.disconnected)
         self.assertIsNone(self.mapper._tcp_iface)
         self.assertFalse(self.mapper._port_hold.is_set())
-        self.assertTrue(self.mapper._force_reconnect)
+        self.assertFalse(self.mapper._force_reconnect)     # the listener reconnects by itself
         cmd = self.popens[0]
         self.assertEqual(cmd[1:3], ['--host', HOST])
         self.assertEqual(cmd[3], '--ota-update')

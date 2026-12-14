@@ -632,11 +632,15 @@ class FirmwareUpdate:
         if m is None:
             return
         self._gap()                            # the listener connects as soon as the port is free
+        # The listener was let go in _hold and waits for the port: it connects
+        # afresh on its own. Asking it to reconnect as well made it connect twice.
+        attr = '_tcp_iface' if self._state.get('path') == 'wifi' else '_serial_iface'
+        if getattr(m, attr, None) is not None:
+            m._force_reconnect = True          # something connected while the update had the radio
+        m._last_radio_packet_time = time.time()     # the watchdog starts counting afresh
         hold = getattr(m, '_port_hold', None)
         if hold is not None:
             hold.clear()
-        m._force_reconnect = True
-        m._last_radio_packet_time = time.time()     # the watchdog starts counting afresh
 
     def _backup(self):
         self._set(status='backup')
