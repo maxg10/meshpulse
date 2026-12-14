@@ -1,5 +1,38 @@
 # Changelog
 
+## v2.9.9
+- New: Firmware check. Once a day MeshPulse asks GitHub for the newest stable
+  Meshtastic firmware (alpha builds and revoked releases are skipped) and the
+  Meshtastic hardware list for the radio's chip family. Mesh Info shows
+  "⬆ 2.7.26 available" next to the firmware version, with a link to the
+  release. These are the only new outgoing requests (api.github.com,
+  api.meshtastic.org); `"firmware_check": false` in config.json turns them off.
+- New: Firmware update for nRF52 radios connected over USB: boards with the
+  usual UF2 bootloader, tested on the Seeed Wio Tracker L1 (2.7.15 to 2.7.26).
+  An Update button next to the new version; about two minutes, and the map
+  shows each step in a banner.
+  - The release package is downloaded from GitHub and checked against the
+    SHA-256 GitHub publishes. Only the .uf2 for this exact board is used; when
+    a board has several builds, the radio's own build name picks it, or the
+    dialog asks.
+  - The radio's settings are saved first (`--export-config`), then its
+    bootloader is started (`--enter-dfu`) and the image is written straight
+    to the bootloader drive. Only the drive of this radio (same USB serial
+    number) is written. The radio's version and settings are checked after.
+  - No sudo while MeshPulse runs: install.sh adds a udev rule
+    (`/etc/udev/rules.d/60-meshpulse-uf2.rules`) that makes UF2 bootloader
+    drives, and no other disk, writable for the MeshPulse user. Run
+    `./install.sh` after updating, as always.
+  - Not offered while a preset scan runs, while the Raspberry Pi reports
+    under-voltage, over TCP, or from the Docker image (no udev there).
+    During an update, requests that talk to the radio are refused and the
+    serial watchdog waits. Starting an update is an admin action.
+  - If MeshPulse restarts with the radio waiting in its bootloader, it writes
+    the same checked image again.
+  - Files are kept in `~/.local/share/meshpulse/firmware`, outside the web
+    root: the saved settings hold the channel keys.
+  - ESP32 radios (update over Wi-Fi) come later.
+
 ## v2.9.8
 - Fix: Over TCP, a message sent from the map or by a plugin (BBS, MeshMUD)
   could be lost while the map said it was sent. Each send opened a second TCP
