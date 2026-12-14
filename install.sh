@@ -252,6 +252,18 @@ if [ -f "$REPO_PATH/config.json" ]; then
     echo "   The live config is $LIVE_CONFIG — copy any settings there."
 fi
 
+# nRF52 firmware updates (backend/firmware_update.py): in DFU mode the radio's
+# bootloader shows up as a small USB drive whose model name contains "UF2".
+# This rule makes such drives, and no other disk, writable for the MeshPulse
+# user, so an update needs no sudo while MeshPulse runs.
+UF2_RULE=/etc/udev/rules.d/60-meshpulse-uf2.rules
+echo "🔌 Allowing radio firmware updates over USB (udev rule)..."
+printf '%s\n' \
+    "# MeshPulse: let $CURRENT_USER write firmware to UF2 bootloader drives (nRF52 radios in DFU mode)" \
+    "ACTION==\"add|change\", SUBSYSTEM==\"block\", ENV{DEVTYPE}==\"disk\", ATTR{removable}==\"1\", ATTRS{model}==\"*UF2*\", OWNER=\"$CURRENT_USER\", MODE=\"0600\"" \
+    | sudo tee "$UF2_RULE" > /dev/null
+sudo udevadm control --reload-rules 2>/dev/null || true
+
 # Reload systemd
 echo "🔄 Reloading systemd..."
 sudo systemctl daemon-reload

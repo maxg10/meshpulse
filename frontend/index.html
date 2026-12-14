@@ -50,10 +50,30 @@
     .net-chip{display:inline-block;width:8px;height:8px;margin-right:6px;background:#9ca3af;
         border:1px solid #4b5563;border-radius:50%;vertical-align:middle}
     .net-chip.other{border-radius:1px;transform:rotate(45deg)}
+    /* Firmware update (backend/firmware_update.py): button, dialog, banner. */
+    .fw-btn{margin-left:6px;padding:1px 7px;border-radius:5px;border:1px solid #16a34a;background:#16a34a;color:#fff;
+        font-size:11px;font-weight:600;cursor:pointer}
+    .fw-btn:hover{background:#15803d}
+    .fw-bg{position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:16px}
+    .fw-dlg{width:100%;max-width:420px;max-height:calc(100vh - 32px);overflow:auto;box-sizing:border-box;background:#111827;color:#e5e7eb;
+        border:1px solid #374151;border-radius:10px;padding:18px;font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;
+        box-shadow:0 10px 40px rgba(0,0,0,.5)}
+    .fw-dlg h3{margin:0 0 8px;font-size:16px}
+    .fw-dlg p{margin:0 0 10px;color:#cbd5e1;font-size:13px}
+    .fw-dlg ul{margin:0 0 10px;padding-left:18px;color:#cbd5e1;font-size:13px}
+    .fw-dlg .fw-problem{color:#fca5a5}
+    .fw-dlg label{display:block;margin:4px 0;font-size:13px;cursor:pointer}
+    .fw-dlg .fw-row{display:flex;gap:8px;justify-content:flex-end;margin-top:12px}
+    .fw-dlg button{padding:8px 14px;border-radius:6px;border:1px solid #4b5563;background:transparent;color:#e5e7eb;font-size:13px;cursor:pointer}
+    .fw-dlg button.fw-go{background:#16a34a;border-color:#16a34a;color:#fff}
+    .fw-dlg button:disabled{opacity:.6;cursor:default}
+    .preset-scan-banner.fw-done{background:#14532d;border-color:#22c55e;color:#dcfce7}
+    .preset-scan-banner .fw-x{margin-left:8px;background:none;border:none;color:inherit;font-size:15px;cursor:pointer;padding:0 2px}
     </style>
 </head>
 <body>
 <div id="preset-scan-banner" class="preset-scan-banner" role="status" hidden></div>
+<div id="fw-update-banner" class="preset-scan-banner" role="status" hidden></div>
 <nav id="topnav">
     <div class="topnav-logo"><a href="https://meshpulse.app" target="_blank" rel="noopener" class="topnav-logo-link">📶 MeshPulse</a> <span id="mapper-version-span" class="version-chip" title="What&#39;s new in this version" style="font-size:11px;color:#f9fafb;font-weight:normal;margin-left:4px;opacity:0.6">v?.?.?<span class="version-page"> — Map</span></span></div>
     <div class="topnav-status">
@@ -354,14 +374,16 @@
             return Math.floor(s / 60) + ':' + ('0' + (s % 60)).slice(-2);
         }
         // Newer stable Meshtastic firmware for the connected radio, from the
-        // once-a-day check in backend/firmware_check.py. Only a link for now.
+        // once-a-day check in backend/firmware_check.py: a link to the release,
+        // and for nRF52 radios on USB an Update button (backend/firmware_update.py).
+        var fwState = null, fwSkew = 0, fwDismissed = null, fwDialog = null, fwTimer = null;
+        function fwShort(v) { return String(v || '').split('.').slice(0, 3).join('.'); }
         function renderFirmwareUpdate(t) {
             const el = document.getElementById('tracker-fw-update');
             if (!el) return;
             el.textContent = '';
             const fu = t && t.firmware_update;
             if (!fu || !fu.newer || !/^https:\/\/github\.com\/meshtastic\//.test(fu.url || '')) return;
-            const short = String(fu.latest).split('.').slice(0, 3).join('.');
             const how = fu.update_path === 'usb' ? 'Update path for this radio: USB (bootloader drive).'
                 : fu.update_path === 'wifi' ? 'Update path for this radio: Wi-Fi (OTA).'
                 : (fu.reason || '');
@@ -369,10 +391,163 @@
             a.href = fu.url;
             a.target = '_blank';
             a.rel = 'noopener';
-            a.textContent = ' \u2b06 ' + short + ' available';
+            a.textContent = ' ⬆ ' + fwShort(fu.latest) + ' available';
             a.title = 'Latest stable Meshtastic firmware: ' + fu.latest + ', released ' + fu.published + '. ' + how;
             a.style.cssText = 'color:#16a34a;text-decoration:none;font-weight:600';
             el.appendChild(a);
+            if (fu.update_path === 'usb' && !(fwState && fwState.active)) {
+                const b = document.createElement('button');
+                b.type = 'button';
+                b.className = 'fw-btn';
+                b.textContent = 'Update';
+                b.title = 'Put Meshtastic ' + fu.latest + ' on this radio over USB';
+                b.addEventListener('click', openFirmwareDialog);
+                el.appendChild(b);
+            }
+        }
+        function fwEl(tag, text, cls) {
+            const e = document.createElement(tag);
+            if (text != null) e.textContent = text;
+            if (cls) e.className = cls;
+            return e;
+        }
+        function openFirmwareDialog() {
+            if (fwDialog) return;
+            fwDialog = fwEl('div', null, 'fw-bg');
+            const box = fwEl('div', null, 'fw-dlg');
+            box.setAttribute('role', 'dialog');
+            box.setAttribute('aria-modal', 'true');
+            box.appendChild(fwEl('h3', '⬆ Update radio firmware'));
+            box.appendChild(fwEl('p', 'Asking MeshPulse…'));
+            fwDialog.appendChild(box);
+            fwDialog.addEventListener('click', function (e) { if (e.target === fwDialog) closeFirmwareDialog(); });
+            document.body.appendChild(fwDialog);
+            if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({type: 'get_firmware_update'}));
+        }
+        function closeFirmwareDialog() {
+            if (fwDialog) fwDialog.remove();
+            fwDialog = null;
+        }
+        function fillFirmwareDialog(o) {
+            if (!fwDialog || !o) return;
+            const box = fwDialog.querySelector('.fw-dlg');
+            box.textContent = '';
+            box.appendChild(fwEl('h3', '⬆ Update radio firmware'));
+            if (o.latest) box.appendChild(fwEl('p', 'From ' + (o.current || '?') + ' to ' + o.latest +
+                                                    ', the newest stable Meshtastic release.'));
+            let choice = o.target || null;
+            const targets = o.targets || [];
+            if (targets.length > 1) {
+                box.appendChild(fwEl('p', 'Which board is this? The firmware differs between them.'));
+                targets.forEach(function (t) {
+                    const l = fwEl('label');
+                    const r = document.createElement('input');
+                    r.type = 'radio';
+                    r.name = 'fw-target';
+                    r.value = t.target;
+                    r.checked = t.target === choice;
+                    r.addEventListener('change', function () { choice = t.target; go.disabled = false; });
+                    l.appendChild(r);
+                    l.appendChild(document.createTextNode(' ' + t.name + (t.current ? ' (the build it runs now)' : '')));
+                    box.appendChild(l);
+                });
+            }
+            const blocking = o.problem && !(o.needs_choice && targets.length > 1);
+            if (blocking) {
+                box.appendChild(fwEl('p', o.problem, 'fw-problem'));
+            } else {
+                const ul = fwEl('ul');
+                const mb = o.size ? ' (' + Math.round(o.size / 1048576) + ' MB)' : '';
+                ['MeshPulse downloads the package from GitHub' + mb + ' and checks its checksum.',
+                 'It saves the radio’s settings, starts its bootloader and writes the firmware over USB.',
+                 'About two minutes. The map pauses meanwhile.',
+                 'Keep the radio plugged in and the Raspberry Pi powered until it is done.'
+                ].forEach(function (x) { ul.appendChild(fwEl('li', x)); });
+                box.appendChild(ul);
+            }
+            const err = fwEl('p', '', 'fw-problem fw-err');
+            box.appendChild(err);
+            const row = fwEl('div', null, 'fw-row');
+            const cancel = fwEl('button', blocking ? 'Close' : 'Cancel');
+            cancel.type = 'button';
+            cancel.addEventListener('click', closeFirmwareDialog);
+            row.appendChild(cancel);
+            const go = fwEl('button', 'Update firmware', 'fw-go');
+            go.type = 'button';
+            go.disabled = !choice;
+            go.addEventListener('click', function () {
+                go.disabled = true;
+                err.textContent = '';
+                if (ws && ws.readyState === WebSocket.OPEN)
+                    ws.send(JSON.stringify({type: 'firmware_update_start', target: choice}));
+            });
+            if (!blocking) row.appendChild(go);
+            box.appendChild(row);
+        }
+        function renderFirmwareBanner() {
+            const el = document.getElementById('fw-update-banner');
+            if (!el) return;
+            const st = fwState;
+            const now = Date.now() / 1000 - fwSkew;
+            const recent = st && st.ended && now - st.ended < (st.status === 'failed' ? 1800 : 120);
+            if (!st || !(st.active || recent) || fwDismissed === st.id + st.status) {
+                el.hidden = true;
+                if (fwTimer) { clearInterval(fwTimer); fwTimer = null; }
+                return;
+            }
+            const to = fwShort(st.to);
+            const pct = (st.progress != null && st.progress !== '') ? ' (' + st.progress + '%)' : '';
+            const steps = {
+                downloading: 'downloading ' + to + pct, preparing: 'checking the package',
+                backup: 'saving the radio’s settings', dfu: 'starting the radio’s bootloader',
+                writing: 'writing ' + to + ' to the radio' + pct, rebooting: 'the radio is restarting',
+                verifying: 'checking the new firmware'
+            };
+            el.textContent = '';
+            el.classList.toggle('preset-scan-error', st.status === 'failed');
+            el.classList.toggle('fw-done', st.status === 'done');
+            if (st.status === 'done') {
+                let t = '✅ Firmware update: the radio runs ' + to + '.';
+                if (st.config_changes) t += ' ' + st.config_changes + ' setting' + (st.config_changes === 1 ? '' : 's') +
+                    ' changed to the new firmware’s defaults.';
+                el.appendChild(document.createTextNode(t));
+            } else if (st.status === 'failed') {
+                el.appendChild(document.createTextNode('⚠️ Firmware update failed: ' + (st.error || '') + '. '));
+                if (st.hint) el.appendChild(fwEl('span', st.hint, 'preset-scan-note'));
+            } else {
+                el.appendChild(document.createTextNode('⬆ Firmware update: ' + (steps[st.status] || st.status) + '. '));
+                el.appendChild(fwEl('span', 'Keep the radio plugged in; the map waits until it is back.', 'preset-scan-note'));
+            }
+            if (!st.active) {
+                const x = fwEl('button', '×', 'fw-x');
+                x.type = 'button';
+                x.title = 'Hide';
+                x.addEventListener('click', function () { fwDismissed = st.id + st.status; renderFirmwareBanner(); });
+                el.appendChild(x);
+            }
+            el.hidden = false;
+            if (!fwTimer) fwTimer = setInterval(renderFirmwareBanner, 5000);
+        }
+        function onFirmwareUpdateMessage(data) {
+            if (data.type === 'firmware_update_status') {
+                const was = fwState && fwState.active;
+                fwState = data;
+                if (data.now) fwSkew = Date.now() / 1000 - data.now;
+                if (data.options) fillFirmwareDialog(data.options);
+                renderFirmwareBanner();
+                if (was !== data.active) renderFirmwareUpdate(trackerInfo);
+            } else if (data.type === 'firmware_update_result') {
+                if (data.ok) closeFirmwareDialog();
+                else if (fwDialog) {
+                    const err = fwDialog.querySelector('.fw-err');
+                    const go = fwDialog.querySelector('.fw-go');
+                    if (err) err.textContent = data.error || 'The update did not start.';
+                    if (go) go.disabled = false;
+                }
+            } else if (data.type === 'radio_busy') {
+                console.warn('[FIRMWARE]', data.request_type, data.error);
+                renderFirmwareBanner();
+            }
         }
         function renderPresetScanBanner() {
             var el = document.getElementById('preset-scan-banner');
@@ -502,6 +677,8 @@
                     console.log('[WS] Connected!');
                     // A scan may already be running (or restoring) when the page opens.
                     try { ws.send(JSON.stringify({type: 'get_preset_scan'})); } catch (e) {}
+                    // ... and so may a firmware update.
+                    try { ws.send(JSON.stringify({type: 'get_firmware_update'})); } catch (e) {}
                     updateWSStatus('connected');
                     isUsingWebSocket = true;
                     // Populate the Connection device dropdown as soon as we can talk
@@ -616,6 +793,9 @@
                         } else if (data.type === 'preset_scan_status' || data.type === 'preset_scan_result' ||
                                    data.type === 'preset_scans') {
                             onPresetScanMessage(data);
+                        } else if (data.type === 'firmware_update_status' || data.type === 'firmware_update_result' ||
+                                   data.type === 'radio_busy') {
+                            onFirmwareUpdateMessage(data);
                         } else if (data.type === 'plugin_data') {
                             // Forward to plugin WebSocket callbacks
                             var channel = data.channel;

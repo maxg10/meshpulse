@@ -7,9 +7,10 @@ Once a day MeshPulse asks two public sources:
 * The hardware list the Meshtastic web flasher uses, for which chip family
   (architecture) a board has, and so which firmware package it needs.
 
-Nothing is downloaded or flashed here: this only tells the browser that a
-newer version exists, and how MeshPulse could put it on this radio. Turned
-off with "firmware_check": false in config.json.
+Nothing is downloaded or flashed here: this tells the browser that a newer
+version exists and how MeshPulse could put it on this radio, and hands
+backend/firmware_update.py the package address and checksum GitHub publishes.
+Turned off with "firmware_check": false in config.json.
 """
 
 import json
@@ -64,7 +65,12 @@ def latest_stable(releases):
     r = best[1]
     return {'tag': r.get('tag_name'), 'version': str(r.get('tag_name') or '').lstrip('v'),
             'url': r.get('html_url'), 'published': str(r.get('published_at') or '')[:10],
-            'assets': sorted(a.get('name') for a in r.get('assets') or [] if a.get('name'))}
+            'assets': sorted(a.get('name') for a in r.get('assets') or [] if a.get('name')),
+            # Firmware packages, with what the update needs to fetch and check one.
+            'zips': {a['name']: {'url': a.get('browser_download_url'), 'size': a.get('size'),
+                                 'digest': a.get('digest')}
+                     for a in r.get('assets') or []
+                     if str(a.get('name') or '').startswith('firmware-') and a['name'].endswith('.zip')}}
 
 
 class FirmwareCheck:
@@ -129,7 +135,9 @@ class FirmwareCheck:
             wait = CHECK_EVERY_S
             if self._enabled():
                 age = time.time() - (self._data.get('checked') or 0)
-                if age >= CHECK_EVERY_S or not self._data.get('latest'):
+                latest = self._data.get('latest') or {}
+                # 'zips' came with firmware updates: a cache from before has no addresses.
+                if age >= CHECK_EVERY_S or not latest or 'zips' not in latest:
                     try:
                         self.refresh()
                         self._on_update()
@@ -163,6 +171,8 @@ class FirmwareCheck:
         arch = board.get('arch')
         out['arch'] = arch
         out['boards'] = [t['name'] for t in board['targets'] if t.get('name')]
+        out['targets'] = [{'target': t['target'], 'name': t.get('name') or t['target']}
+                          for t in board['targets'] if t.get('target')]
         zip_name = f"firmware-{ZIP_ARCH.get(arch, arch)}-{latest['version']}.zip"
         if zip_name not in latest.get('assets', []):
             out['reason'] = f'The release has no firmware package for {arch}.'
@@ -183,3 +193,22 @@ class FirmwareCheck:
         else:
             out['reason'] = f'No update path for {arch}.'
         return out
+
+    def package(self, hw_model):
+        """The firmware package for this board in the newest stable release, or None:
+        {version, arch, zip, url, size, digest, targets: [{target, name}]}."""
+        with self._lock:
+            latest = self._data.get('latest')
+            boards = self._data.get('boards') or {}
+        board = boards.get(str(hw_model or ''))
+        if not latest or board is None:
+            return None
+        arch = board.get('arch')
+        zip_name = f"firmware-{ZIP_ARCH.get(arch, arch)}-{latest['version']}.zip"
+        z = (latest.get('zips') or {}).get(zip_name)
+        if not z:
+            return None
+        return {'version': latest['version'], 'arch': arch, 'zip': zip_name, 'url': z.get('url'),
+                'size': z.get('size'), 'digest': z.get('digest'),
+                'targets': [{'target': t['target'], 'name': t.get('name') or t['target']}
+                            for t in board['targets'] if t.get('target')]}

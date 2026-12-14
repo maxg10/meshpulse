@@ -47,6 +47,8 @@ PROTECTED = frozenset({
     'send_message', 'traceroute', 'request_position', 'ping_device',
     # the radio leaves its own preset for a while (backend/preset_scan.py)
     'preset_scan_start', 'preset_scan_stop',
+    # new firmware onto the radio (backend/firmware_update.py)
+    'firmware_update_start',
 })
 
 ITERATIONS = 120_000          # ~0.5 s on a Raspberry Pi 2, once per login

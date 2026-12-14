@@ -40,6 +40,7 @@ import uuid
 import admin_auth   # backend/admin_auth.py, next to this file
 import preset_scan  # backend/preset_scan.py: listen on other LoRa presets, then restore
 import firmware_check  # backend/firmware_check.py: is there newer firmware for the radio?
+import firmware_update  # backend/firmware_update.py: put it on an nRF52 radio over USB
 import platform
 import meshtastic
 import meshtastic.tcp_interface
@@ -167,12 +168,28 @@ mapper = None
 plugin_manager = None
 PRESET_SCAN = None   # preset_scan.PresetScan, created in main()
 FIRMWARE_CHECK = None   # firmware_check.FirmwareCheck, created in main()
+FIRMWARE_UPDATE = None  # firmware_update.FirmwareUpdate, created in main()
 
 
 def _scan_capturing():
     """True while a preset scan has the radio: its packets must not reach the map,
     the statistics or the plugins (see backend/preset_scan.py)."""
     return PRESET_SCAN is not None and PRESET_SCAN.capturing
+
+
+def _firmware_updating():
+    """True while backend/firmware_update.py has the radio (or is about to)."""
+    return FIRMWARE_UPDATE is not None and FIRMWARE_UPDATE.active
+
+
+# Requests that talk to the radio, or take its port, refused during a firmware
+# update: the radio is in its bootloader or restarting for part of it.
+RADIO_BUSY_DURING_UPDATE = frozenset({
+    'connect', 'get_config', 'set_config', 'save_channel', 'set_fixed_position', 'clear_fixed_position',
+    'test_coverage', 'remote_admin_get', 'remote_admin_set', 'remote_admin_reboot', 'remote_admin_arm',
+    'remote_admin_disarm', 'send_message', 'traceroute', 'request_position', 'ping_device',
+    'preset_scan_start',
+})
 _ADMIN_AUTH = None
 
 
@@ -2636,6 +2653,8 @@ class ListenBasedMapper:
                 continue  # watchdog only for serial mode
             if _scan_capturing():
                 continue  # the scan watches its own radio
+            if _firmware_updating():
+                continue  # the update has the port; the radio reboots on its own
             silence = time.time() - self._last_radio_packet_time
             if silence > WATCHDOG_TIMEOUT:
                 print(f"[WATCHDOG] No packets for {int(silence)}s — restarting meshtastic listener...")
@@ -4972,7 +4991,7 @@ class ListenBasedMapper:
 
                     if self._force_reconnect:
                         self._force_reconnect = False
-                        raise Exception("Reconnect after a preset scan settings change")
+                        raise Exception("Reconnect requested (radio settings or firmware changed)")
 
                     # Health check — if no packet received for 60s after connection, assume disconnect.
                     # A preset with nobody on it is quiet for longer during a scan.
@@ -5294,7 +5313,7 @@ class ListenBasedMapper:
 
                     if self._force_reconnect:
                         self._force_reconnect = False
-                        raise Exception("Reconnect after a preset scan settings change")
+                        raise Exception("Reconnect requested (radio settings or firmware changed)")
 
                     # Health check — if no packet received for 90s after connection, assume disconnect
                     silence = time.time() - self._last_radio_packet_time
@@ -6216,6 +6235,10 @@ async def websocket_handler(websocket):
                     if _auth.required() and authed_key != _auth.fingerprint():
                         await websocket.send(json.dumps({'type': 'auth_required', 'request_type': _t}))
                         continue
+                if _t in RADIO_BUSY_DURING_UPDATE and _firmware_updating():
+                    await websocket.send(safe_json({'type': 'radio_busy', 'request_type': _t,
+                                                    'error': 'The radio firmware is being updated. Try again in a few minutes.'}))
+                    continue
                 if _t in UPLOAD_TYPES:
                     await _handle_upload_message(websocket, data)
                     continue
@@ -6283,6 +6306,18 @@ async def websocket_handler(websocket):
                     else:
                         scans = await asyncio.to_thread(PRESET_SCAN.history, data.get('id'))
                         await websocket.send(safe_json({'type': 'preset_scans', 'id': data.get('id'), 'scans': scans}))
+                elif data.get('type') in ('get_firmware_update', 'firmware_update_start'):
+                    if FIRMWARE_UPDATE is None:
+                        await websocket.send(safe_json({'type': 'firmware_update_result', 'ok': False,
+                                                        'error': 'Firmware update is not available'}))
+                    elif data.get('type') == 'get_firmware_update':
+                        opts = await asyncio.to_thread(FIRMWARE_UPDATE.options)
+                        await websocket.send(safe_json({'type': 'firmware_update_status', 'options': opts,
+                                                        **FIRMWARE_UPDATE.status()}))
+                    else:
+                        target = data.get('target')
+                        res = await asyncio.to_thread(FIRMWARE_UPDATE.start, str(target) if target else None)
+                        await websocket.send(safe_json({'type': 'firmware_update_result', 'action': 'start', **res}))
                 elif data.get('type') == 'get_config':
                     if mapper:
                         try:
@@ -7711,6 +7746,32 @@ if __name__ == '__main__':
             enabled=lambda: bool((mapper.config if mapper else load_config()).get('firmware_check', True)),
             on_update=lambda: mapper._attach_firmware_update() if mapper else None)
         FIRMWARE_CHECK.start()
+
+        # Puts newer firmware on an nRF52 radio over USB, when the browser asks.
+        def _firmware_flashed(version):
+            # Called while the update still holds the port: read the radio afresh
+            # (--info), as at start-up. A mapper that started with the radio in
+            # its bootloader knew nothing about it until now.
+            if not mapper:
+                return
+            old = dict(getattr(mapper, 'tracker_info', None) or {})
+            node_id = mapper.get_local_node_id() if getattr(mapper, 'port', None) else None
+            if node_id:
+                mapper.local_node_id = node_id
+                # Position, battery and radio stats come back with the next packets;
+                # until then keep what was known.
+                for k, v in old.items():
+                    if k != 'firmware_update':
+                        mapper.tracker_info.setdefault(k, v)
+            elif isinstance(getattr(mapper, 'tracker_info', None), dict):
+                mapper.tracker_info['firmware'] = version
+                mapper._attach_firmware_update()
+
+        FIRMWARE_UPDATE = firmware_update.FirmwareUpdate(
+            lambda: mapper, FIRMWARE_CHECK,
+            broadcast=lambda msg: websockets.broadcast(set(connected_clients), safe_json(msg)),
+            scan_busy=_scan_capturing, on_flashed=_firmware_flashed)
+        FIRMWARE_UPDATE.resume()
 
         # Mapper loop with runtime restart support
         _watchdog_started = False
