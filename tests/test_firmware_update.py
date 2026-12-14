@@ -516,6 +516,37 @@ class WifiUpdateTest(unittest.TestCase):
         self.assertEqual(st['status'], 'done', st)
         self.assertTrue(any('did not answer' in l for l in st['log']))
 
+    def test_gap_between_connections(self):
+        # Every connection to the ESP32 waits for the last one to settle.
+        events = []
+        cli, popen = self.run_cli, self.popen
+        self.run_cli = lambda cmd, **kw: (events.append('cli'), cli(cmd, **kw))[1]
+        self.popen = lambda cmd, **kw: (events.append('ota'), popen(cmd, **kw))[1]
+        u = self.make()
+        u._sleep = lambda s: events.append(round(s))
+        st = self.run_update(u)
+        self.assertEqual(st['status'], 'done', st)
+        for i, e in enumerate(events):
+            if e in ('cli', 'ota'):
+                self.assertGreaterEqual(events[i - 1], 8, events)
+
+    def test_version_from_info_when_metadata_is_silent(self):
+        cli = self.run_cli
+
+        def no_metadata(cmd, **kw):
+            if cmd[3] == '--device-metadata':
+                self.calls.append(cmd[1:])
+                return types.SimpleNamespace(returncode=-1, stdout='', stderr='timed out')
+            if cmd[3] == '--info':
+                self.calls.append(cmd[1:])
+                return types.SimpleNamespace(returncode=0, stderr='',
+                                             stdout=f'Metadata: {{"firmwareVersion": "{NEW}", "hwModel": "HELTEC_V3"}}')
+            return cli(cmd, **kw)
+        self.run_cli = no_metadata
+        st = self.run_update(self.make())
+        self.assertEqual(st['status'], 'done', st)
+        self.assertIn(['--host', HOST, '--info'], self.calls)
+
     def test_restart_during_wifi_update_is_reported(self):
         u = self.make()
         u._state = {'id': 'x', 'status': 'uploading', 'path': 'wifi', 'host': HOST, 'log': []}

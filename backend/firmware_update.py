@@ -85,6 +85,10 @@ ESP_MAX_BYTES = 8 * 1024 * 1024
 API_PORT = 4403
 OTA_TIMEOUT_S = 600               # the whole --ota-update run; about 30 s for 2 MB on a Heltec V3
 CLI_TRIES = 3                     # a TCP CLI call can hang once and answer the next time
+# An ESP32 keeps one API client, and a connection opened right after the last
+# one closed hangs or times out (seen again and again on a Heltec V3): every
+# Wi-Fi step waits this long after the previous connection to the radio.
+ESP_GAP_S = 10
 
 UDEV_RULE = '/etc/udev/rules.d/60-meshpulse-uf2.rules'
 SYS_BLOCK = '/sys/block'
@@ -228,6 +232,7 @@ class FirmwareUpdate:
         self._thread = None
         self._last_push = 0.0
         self._held = None
+        self._tcp_closed_at = 0.0
         self._state = self._load() or {}
 
     # ── state on disk ───────────────────────────────────────────────────
@@ -580,14 +585,28 @@ class FirmwareUpdate:
             return [cli, '--host', host if port == API_PORT else f'{host}:{port}']
         return [cli, '--port', self._state['port']]
 
+    def _gap(self):
+        """Over Wi-Fi: let the radio settle after the last connection closed."""
+        if self._state.get('path') != 'wifi':
+            return
+        wait = ESP_GAP_S - (time.time() - self._tcp_closed_at)
+        if wait > 0:
+            self._sleep(wait)
+
+    def _closed(self):
+        self._tcp_closed_at = time.time()
+
     def _cli(self, *args, timeout=CLI_TIMEOUT_S):
         """One meshtastic CLI call. A call that hangs is stopped and reported
         as failed (returncode -1), never left holding the radio."""
+        self._gap()
         try:
             return self._run_cmd(self._base_cmd() + list(args), capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             self._log(f'meshtastic {" ".join(args)} did not answer within {timeout} s')
             return subprocess.CompletedProcess(args, -1, '', 'timed out')
+        finally:
+            self._closed()
 
     def _hold(self):
         """Take the serial port from the listener, as preset_scan.py does for the CLI."""
@@ -604,6 +623,7 @@ class FirmwareUpdate:
             except Exception as e:
                 print(f"[FWUPDATE] Disconnecting the listener: {e}")
             setattr(m, attr, None)
+            self._closed()
             self._sleep(2)
 
     def _release(self):
@@ -611,6 +631,7 @@ class FirmwareUpdate:
         self._held = None
         if m is None:
             return
+        self._gap()                            # the listener connects as soon as the port is free
         hold = getattr(m, '_port_hold', None)
         if hold is not None:
             hold.clear()
@@ -626,7 +647,7 @@ class FirmwareUpdate:
             text = r.stdout or ''
             if r.returncode == 0 and 'config:' in text:
                 break
-            self._sleep(5)
+            self._sleep(ESP_GAP_S if self._state.get('path') == 'wifi' else 5)
         else:
             raise RuntimeError('could not save the radio settings first: ' + (r.stderr or text).strip()[-200:])
         path = os.path.join(d, name)
@@ -748,6 +769,7 @@ class FirmwareUpdate:
         self._set(status='uploading', progress=0)
         self._log('Sending the firmware over Wi-Fi')
         cmd = self._base_cmd() + ['--ota-update', path]
+        self._gap()
         proc = self._popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         timer = threading.Timer(OTA_TIMEOUT_S, proc.kill)
         timer.daemon = True
@@ -769,6 +791,7 @@ class FirmwareUpdate:
             rc = proc.wait(timeout=30)
         finally:
             timer.cancel()
+            self._closed()
         text = tail.decode('utf-8', 'replace')
         if rc != 0 or 'completed successfully' not in text:
             last = [l.strip() for l in re.split(r'[\r\n]+', text) if l.strip()][-1:] or ['no answer']
@@ -781,7 +804,9 @@ class FirmwareUpdate:
         host, port = self._state['host'], self._state.get('api_port') or API_PORT
         start = time.time()
         while time.time() - start < REBOOT_WAIT_S:
-            if self._port_open(host, port):
+            up = self._port_open(host, port)
+            self._closed()                      # the check itself opened and closed a connection
+            if up:
                 break
             self._sleep(2)
         else:
@@ -796,6 +821,11 @@ class FirmwareUpdate:
         for attempt in range(VERIFY_TRIES):
             r = self._cli('--device-metadata', timeout=60)
             m = re.search(r'firmware_version:\s*"?([0-9][\w.\-]*)', r.stdout or '')
+            if not m:
+                # Some firmware never answers the metadata request (2.7.21 on a
+                # Heltec V3); --info carries the version too, as MeshPulse reads it.
+                r = self._cli('--info', timeout=90)
+                m = re.search(r'"firmwareVersion":\s*"([0-9][\w.\-]*)"', r.stdout or '')
             if m:
                 version = m.group(1)
                 break
@@ -806,10 +836,12 @@ class FirmwareUpdate:
             raise RuntimeError(f'the radio reports {version}, not {self._state["to"]}')
         self._log(f'The radio runs {version}')
         changes = self._compare_settings()
+        self._gap()                            # on_flashed reads the radio with --info
         try:
             self._on_flashed(version)
         except Exception as e:
             print(f"[FWUPDATE] on_flashed: {e}")
+        self._closed()
         image = self._state.get('image') or self._state.get('uf2')
         if image:
             try:
