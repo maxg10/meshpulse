@@ -1,4 +1,4 @@
-"""Firmware update for nRF52 radios connected over USB.
+"""Firmware update: nRF52 radios over USB, ESP32 radios over Wi-Fi.
 
 backend/firmware_check.py knows when newer stable firmware exists. This puts
 it on the radio, the way the Meshtastic docs describe for nRF52 boards, with
@@ -24,16 +24,28 @@ was (in the bootloader at worst, where one press of reset starts the old
 firmware again). A MeshPulse that restarts with the radio waiting in its
 bootloader writes the same checked image again.
 
+ESP32 radios connected over TCP take the update over Wi-Fi instead, with the
+Meshtastic OTA the radio has had since 2.7.18 (meshtastic --ota-update,
+library 2.7.11 or newer): the app image (never the .factory.bin) is checked
+for the ESP32 image mark and the radio's chip, the TCP connection is let go
+(an ESP32 keeps one client), the settings are saved, the image is sent, and
+the radio is checked once it is back on its API port. There is no bootloader
+drive to fall back on: a radio that does not come back needs USB and the
+Meshtastic web flasher, so a restart in the middle of it is reported, not
+repeated.
+
 Files go to ~/.local/share/meshpulse/firmware, outside the web root: the
 saved settings hold the channel keys.
 """
 
 import glob
 import hashlib
+import importlib.util
 import json
 import os
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import threading
@@ -41,10 +53,10 @@ import time
 import urllib.request
 import zipfile
 
-from firmware_check import parse_version
+from firmware_check import WIFI_OTA_MIN, parse_version
 
-ACTIVE = ('downloading', 'preparing', 'backup', 'dfu', 'writing', 'rebooting', 'verifying')
-# From 'dfu' on the radio may sit in its bootloader: a restart has to finish the job.
+ACTIVE = ('downloading', 'preparing', 'backup', 'dfu', 'writing', 'uploading', 'rebooting', 'verifying')
+# From 'dfu' on an nRF52 radio may sit in its bootloader: a restart has to finish the job.
 RADIO_STAGES = ('dfu', 'writing', 'rebooting', 'verifying')
 
 UF2_MAGIC0, UF2_MAGIC1, UF2_MAGIC_END = 0x0A324655, 0x9E5D5157, 0x0AB16F30
@@ -65,6 +77,18 @@ VERIFY_TRIES = 3
 RESUME_WAIT_S = 30
 ACCESS_WAIT_S = 10                # udev hands the new drive to the MeshPulse user a moment after it appears
 STATUS_EVERY_S = 1
+
+# ESP32 app images (esp_image_header_t): first byte, and the chip id at offset 12.
+ESP_IMAGE_MAGIC = 0xE9
+ESP_CHIP_ID = {'esp32': 0, 'esp32-s3': 9, 'esp32-c3': 5, 'esp32-c6': 13}
+ESP_MAX_BYTES = 8 * 1024 * 1024
+API_PORT = 4403
+OTA_TIMEOUT_S = 600               # the whole --ota-update run; about 30 s for 2 MB on a Heltec V3
+CLI_TRIES = 3                     # a TCP CLI call can hang once and answer the next time
+# An ESP32 keeps one API client, and a connection opened right after the last
+# one closed hangs or times out (seen again and again on a Heltec V3): every
+# Wi-Fi step waits this long after the previous connection to the radio.
+ESP_GAP_S = 10
 
 UDEV_RULE = '/etc/udev/rules.d/60-meshpulse-uf2.rules'
 SYS_BLOCK = '/sys/block'
@@ -97,6 +121,44 @@ def check_uf2(data, family=FAMILY_NRF52840):
         if not flags & UF2_FLAG_FAMILY or fam != family:
             raise ValueError(f'UF2 image for another chip (family {fam:#x})')
     return n
+
+
+def check_esp_image(data, arch):
+    """An ESP32 app image for this chip. Returns its size; raises ValueError."""
+    if not data or len(data) < 24 or len(data) > ESP_MAX_BYTES:
+        raise ValueError('not an ESP32 image (size)')
+    if data[0] != ESP_IMAGE_MAGIC:
+        raise ValueError('not an ESP32 image')
+    want = ESP_CHIP_ID.get(arch)
+    chip = int.from_bytes(data[12:14], 'little')
+    if want is None or chip != want:
+        raise ValueError(f'ESP32 image for another chip (chip id {chip})')
+    return len(data)
+
+
+def ota_available():
+    """The meshtastic library can send firmware over Wi-Fi (2.7.11 and newer)."""
+    try:
+        return importlib.util.find_spec('meshtastic.ota') is not None
+    except Exception:
+        return False
+
+
+def tcp_open(host, port, timeout=2):
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def split_host(raw):
+    """'192.168.1.200' or '192.168.1.200:4403' -> (host, port)."""
+    raw = str(raw or '').strip()
+    if raw.count(':') == 1 and raw.rsplit(':', 1)[1].isdigit():
+        h, p = raw.rsplit(':', 1)
+        return h, int(p)
+    return raw, API_PORT
 
 
 def read_throttled():
@@ -145,7 +207,8 @@ class FirmwareUpdate:
     def __init__(self, mapper_getter, check, work_dir=None, broadcast=None, scan_busy=None,
                  on_flashed=None, runner=subprocess.run, sleep=time.sleep, opener=None,
                  sys_block=SYS_BLOCK, udev_rule=UDEV_RULE, throttled=read_throttled,
-                 sys_tty='/sys/class/tty', dev_dir='/dev'):
+                 sys_tty='/sys/class/tty', dev_dir='/dev', popen=subprocess.Popen,
+                 ota_ok=ota_available, port_open=tcp_open):
         self._mapper = mapper_getter
         self._check = check
         self._dir = work_dir or default_work_dir()
@@ -162,10 +225,14 @@ class FirmwareUpdate:
         self._dev_dir = dev_dir
         self._udev_rule = udev_rule
         self._throttled = throttled
+        self._popen = popen
+        self._ota_ok = ota_ok
+        self._port_open = port_open
         self._lock = threading.RLock()
         self._thread = None
         self._last_push = 0.0
         self._held = None
+        self._tcp_closed_at = 0.0
         self._state = self._load() or {}
 
     # ── state on disk ───────────────────────────────────────────────────
@@ -239,7 +306,7 @@ class FirmwareUpdate:
     def status(self):
         with self._lock:
             s = dict(self._state)
-        out = {k: s.get(k) for k in ('id', 'status', 'from', 'to', 'target', 'board', 'started', 'ended',
+        out = {k: s.get(k) for k in ('id', 'status', 'path', 'from', 'to', 'target', 'board', 'started', 'ended',
                                       'error', 'hint', 'progress', 'config_changes', 'backup_file')}
         out['active'] = self.active
         out['now'] = _now()
@@ -252,7 +319,7 @@ class FirmwareUpdate:
         problem, ctx = self._preflight(m, None)
         out = {'ok': problem is None, 'problem': problem, 'needs_choice': False}
         if ctx:
-            out.update({'current': ctx.get('current'), 'latest': ctx['pkg']['version'],
+            out.update({'current': ctx.get('current'), 'latest': ctx['pkg']['version'], 'path': ctx.get('path'),
                         'size': ctx['pkg'].get('size'), 'targets': ctx['targets'],
                         'target': ctx.get('target'), 'needs_choice': ctx.get('target') is None})
         return out
@@ -262,6 +329,9 @@ class FirmwareUpdate:
     @staticmethod
     def _iface(m):
         try:
+            if getattr(m, 'connection_type', None) == 'tcp':
+                t = getattr(m, '_tcp_iface', None)
+                return getattr(t, 'interface', None) or t
             si = getattr(m, '_serial_iface', None)
             return si.iface if si is not None else None
         except Exception:
@@ -285,8 +355,7 @@ class FirmwareUpdate:
             return 'A firmware update is already running.', None
         if m is None:
             return 'The radio is not connected.', None
-        if getattr(m, 'connection_type', None) != 'serial':
-            return 'nRF52 radios are updated over USB; this one is connected over the network.', None
+        conn = getattr(m, 'connection_type', None)
         ti = getattr(m, 'tracker_info', None) or {}
         current = ti.get('firmware')
         pkg = self._check.package(ti.get('hw_model')) if self._check is not None else None
@@ -296,7 +365,9 @@ class FirmwareUpdate:
         pio = self._pio_env(m)
         for t in targets:
             t['current'] = (t['target'] == pio)
-        ctx = {'pkg': pkg, 'current': current, 'targets': targets, 'pio_env': pio}
+        arch = str(pkg.get('arch') or '')
+        path = 'usb' if arch == 'nrf52840' else 'wifi' if arch.startswith('esp32') else None
+        ctx = {'pkg': pkg, 'current': current, 'targets': targets, 'pio_env': pio, 'path': path}
         if target:
             ctx['target'] = target if any(t['target'] == target for t in targets) else None
             if ctx['target'] is None:
@@ -307,8 +378,15 @@ class FirmwareUpdate:
             ctx['target'] = targets[0]['target']
         else:
             ctx['target'] = None
-        if pkg.get('arch') != 'nrf52840':
-            return 'Only nRF52 radios can be updated from MeshPulse for now.', ctx
+        if path is None:
+            return 'Only nRF52 and ESP32 radios can be updated from MeshPulse.', ctx
+        if path == 'usb' and conn != 'serial':
+            return 'nRF52 radios are updated over USB; this one is connected over the network.', ctx
+        if path == 'wifi' and conn != 'tcp':
+            return ('ESP32 radios are updated over Wi-Fi: connect MeshPulse to this one over TCP '
+                    '(its IP address) to update it.'), ctx
+        if path == 'wifi' and arch not in ESP_CHIP_ID:
+            return f'No Wi-Fi update for {arch} radios.', ctx
         cur_v, new_v = parse_version(current), parse_version(pkg['version'])
         if cur_v is None:
             return 'The radio has not told MeshPulse its firmware version.', ctx
@@ -320,6 +398,8 @@ class FirmwareUpdate:
             return 'GitHub publishes no checksum for this package, so it cannot be checked.', ctx
         if self._scan_busy():
             return 'A preset scan is running. Update once it is done.', ctx
+        if path == 'wifi':
+            return self._preflight_wifi(m, ctx, cur_v)
         port = self._port(m)
         if not port or not os.path.exists(port):
             return 'The serial port of the radio is not known.', ctx
@@ -332,6 +412,24 @@ class FirmwareUpdate:
         if th is not None and th & 0x1:
             return ('The Raspberry Pi reports under-voltage right now. Fix the power supply first: '
                     'a power dip while writing could stop the update half way.'), ctx
+        return self._preflight_common(ctx)
+
+    def _preflight_wifi(self, m, ctx, cur_v):
+        if cur_v < WIFI_OTA_MIN:
+            return ('Wi-Fi updates need firmware 2.7.18 or newer on the radio. Update it over USB once '
+                    '(Meshtastic web flasher); after that MeshPulse can do it.'), ctx
+        if not self._ota_ok():
+            return ('The meshtastic library on this system is too old for Wi-Fi updates (2.7.11 or newer '
+                    'is needed). ./install.sh updates it, or: pip3 install --user --upgrade '
+                    '"meshtastic>=2.7.11" --break-system-packages'), ctx
+        host, port = split_host(getattr(m, 'host', None))
+        if not host:
+            return 'The address of the radio is not known.', ctx
+        ctx['host'], ctx['api_port'] = host, port
+        return self._preflight_common(ctx)
+
+    def _preflight_common(self, ctx):
+        pkg = ctx['pkg']
         try:
             free = shutil.disk_usage(self._ensure_dir()).free
         except OSError:
@@ -355,9 +453,11 @@ class FirmwareUpdate:
             self._state = {
                 'id': time.strftime('%Y%m%d-%H%M%S'), 'status': 'downloading', 'from': ctx['current'],
                 'to': pkg['version'], 'target': ctx['target'], 'board': name,
-                'hw_model': (m.tracker_info or {}).get('hw_model'), 'port': ctx['port'],
+                'hw_model': (m.tracker_info or {}).get('hw_model'), 'path': ctx['path'],
+                'arch': pkg.get('arch'), 'port': ctx.get('port'), 'host': ctx.get('host'),
+                'api_port': ctx.get('api_port'),
                 'usb_serial': None, 'started': _now(), 'ended': None, 'error': None, 'hint': None,
-                'progress': 0, 'config_changes': None, 'backup_file': None, 'uf2': None, 'log': [],
+                'progress': 0, 'config_changes': None, 'backup_file': None, 'image': None, 'log': [],
             }
             self._log(f"Updating {name} from {ctx['current']} to {pkg['version']}")
             self._save()
@@ -372,9 +472,13 @@ class FirmwareUpdate:
             self._hold()
             try:
                 self._backup()
-                self._enter_bootloader()
-                self._write_image(data)
-                self._finish()
+                if self._state.get('path') == 'wifi':
+                    self._ota_upload()
+                    self._finish_wifi()
+                else:
+                    self._enter_bootloader()
+                    self._write_image(data)
+                    self._finish()
             finally:
                 self._release()
         except Exception as e:
@@ -383,7 +487,11 @@ class FirmwareUpdate:
     def _fail(self, error):
         stage = self._state.get('status')
         hint = None
-        if stage in ('dfu', 'writing', 'rebooting'):
+        if self._state.get('path') == 'wifi' and stage in ('uploading', 'rebooting', 'verifying'):
+            hint = ('Give the radio a few minutes: it may still be restarting. If it does not come back on '
+                    'Wi-Fi, connect it by USB and install the firmware with the Meshtastic web flasher '
+                    '(flasher.meshtastic.org).')
+        elif stage in ('dfu', 'writing', 'rebooting'):
             hint = ('If the radio does not start again, it waits in its bootloader: a drive appears when it is '
                     'plugged in. Restart MeshPulse with the radio connected and it writes the firmware again, '
                     'or press reset once to start the old firmware (only before a write began).')
@@ -403,26 +511,32 @@ class FirmwareUpdate:
         else:
             self._log('Package already downloaded and checked')
         self._set(status='preparing', progress=None)
-        member = f"firmware-{self._state['target']}-{pkg['version']}.uf2"
+        wifi = self._state.get('path') == 'wifi'
+        # The app image, never the .factory.bin (it starts with the bootloader).
+        member = f"firmware-{self._state['target']}-{pkg['version']}.{'bin' if wifi else 'uf2'}"
         with zipfile.ZipFile(zpath) as z:
             names = z.namelist()
             if member not in names:
                 raise RuntimeError(f'the package has no {member}')
             info = z.getinfo(member)
-            if info.file_size > UF2_MAX_BYTES:
-                raise RuntimeError(f'{member} is too big for a UF2 image')
+            if info.file_size > (ESP_MAX_BYTES if wifi else UF2_MAX_BYTES):
+                raise RuntimeError(f'{member} is too big for a firmware image')
             data = z.read(member)
-        blocks = check_uf2(data)
+        if wifi:
+            size = check_esp_image(data, self._state.get('arch'))
+            what = f'{size // 1024} KB ESP32 image'
+        else:
+            what = f'{check_uf2(data)} blocks'
         upath = os.path.join(d, member)
         fd = os.open(upath, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, 'wb') as f:
             f.write(data)
         try:
-            os.remove(zpath)                       # 30 to 40 MB; the image is all that is needed now
+            os.remove(zpath)                       # 40 to 400 MB; the image is all that is needed now
         except OSError:
             pass
-        self._log(f'{member}: {blocks} blocks, checked')
-        self._set(uf2=upath)
+        self._log(f'{member}: {what}, checked')
+        self._set(image=upath)
         return data
 
     @staticmethod
@@ -463,10 +577,36 @@ class FirmwareUpdate:
 
     # ── 2. the radio ────────────────────────────────────────────────────
 
-    def _cli(self, *args, timeout=CLI_TIMEOUT_S):
+    def _base_cmd(self):
         m = self._mapper()
-        cmd = [getattr(m, 'meshtastic_cmd', None) or 'meshtastic', '--port', self._state['port'], *args]
-        return self._run_cmd(cmd, capture_output=True, text=True, timeout=timeout)
+        cli = getattr(m, 'meshtastic_cmd', None) or 'meshtastic'
+        if self._state.get('path') == 'wifi':
+            host, port = self._state['host'], self._state.get('api_port') or API_PORT
+            return [cli, '--host', host if port == API_PORT else f'{host}:{port}']
+        return [cli, '--port', self._state['port']]
+
+    def _gap(self):
+        """Over Wi-Fi: let the radio settle after the last connection closed."""
+        if self._state.get('path') != 'wifi':
+            return
+        wait = ESP_GAP_S - (time.time() - self._tcp_closed_at)
+        if wait > 0:
+            self._sleep(wait)
+
+    def _closed(self):
+        self._tcp_closed_at = time.time()
+
+    def _cli(self, *args, timeout=CLI_TIMEOUT_S):
+        """One meshtastic CLI call. A call that hangs is stopped and reported
+        as failed (returncode -1), never left holding the radio."""
+        self._gap()
+        try:
+            return self._run_cmd(self._base_cmd() + list(args), capture_output=True, text=True, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self._log(f'meshtastic {" ".join(args)} did not answer within {timeout} s')
+            return subprocess.CompletedProcess(args, -1, '', 'timed out')
+        finally:
+            self._closed()
 
     def _hold(self):
         """Take the serial port from the listener, as preset_scan.py does for the CLI."""
@@ -475,13 +615,15 @@ class FirmwareUpdate:
         if hold is not None:
             hold.set()
         self._held = m
-        si = getattr(m, '_serial_iface', None)
-        if si is not None:
+        attr = '_tcp_iface' if self._state.get('path') == 'wifi' else '_serial_iface'
+        conn = getattr(m, attr, None)
+        if conn is not None:
             try:
-                si.disconnect()
+                conn.disconnect()             # an ESP32 keeps one TCP client: the CLI needs it
             except Exception as e:
                 print(f"[FWUPDATE] Disconnecting the listener: {e}")
-            m._serial_iface = None
+            setattr(m, attr, None)
+            self._closed()
             self._sleep(2)
 
     def _release(self):
@@ -489,19 +631,28 @@ class FirmwareUpdate:
         self._held = None
         if m is None:
             return
+        self._gap()                            # the listener connects as soon as the port is free
+        # The listener was let go in _hold and waits for the port: it connects
+        # afresh on its own. Asking it to reconnect as well made it connect twice.
+        attr = '_tcp_iface' if self._state.get('path') == 'wifi' else '_serial_iface'
+        if getattr(m, attr, None) is not None:
+            m._force_reconnect = True          # something connected while the update had the radio
+        m._last_radio_packet_time = time.time()     # the watchdog starts counting afresh
         hold = getattr(m, '_port_hold', None)
         if hold is not None:
             hold.clear()
-        m._force_reconnect = True
-        m._last_radio_packet_time = time.time()     # the watchdog starts counting afresh
 
     def _backup(self):
         self._set(status='backup')
         d = self._ensure_dir('backups')
         name = f"{self._state.get('hw_model') or 'radio'}-{self._state['from']}-{self._state['id']}.yaml"
-        r = self._cli('--export-config')
-        text = r.stdout or ''
-        if r.returncode != 0 or 'config:' not in text:
+        for attempt in range(CLI_TRIES):
+            r = self._cli('--export-config', timeout=60)
+            text = r.stdout or ''
+            if r.returncode == 0 and 'config:' in text:
+                break
+            self._sleep(ESP_GAP_S if self._state.get('path') == 'wifi' else 5)
+        else:
             raise RuntimeError('could not save the radio settings first: ' + (r.stderr or text).strip()[-200:])
         path = os.path.join(d, name)
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -613,12 +764,72 @@ class FirmwareUpdate:
             self._sleep(1)
         else:
             raise RuntimeError('the radio did not come back after the write')
+        self._verify()
+
+    def _ota_upload(self):
+        """meshtastic --ota-update: the radio restarts into its OTA loader and
+        takes the image over Wi-Fi. Progress comes from the CLI's own output."""
+        path = self._state['image']
+        self._set(status='uploading', progress=0)
+        self._log('Sending the firmware over Wi-Fi')
+        cmd = self._base_cmd() + ['--ota-update', path]
+        self._gap()
+        proc = self._popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        timer = threading.Timer(OTA_TIMEOUT_S, proc.kill)
+        timer.daemon = True
+        timer.start()
+        tail = b''
+        t0 = time.time()
+        try:
+            read = getattr(proc.stdout, 'read1', proc.stdout.read)
+            while True:
+                chunk = read(4096)
+                if not chunk:
+                    break
+                tail = (tail + chunk)[-4096:]
+                pct = re.findall(rb'\[\s*([\d.]+)%\]', chunk)
+                if pct:
+                    with self._lock:
+                        self._state['progress'] = min(100, int(float(pct[-1])))
+                    self._push()
+            rc = proc.wait(timeout=30)
+        finally:
+            timer.cancel()
+            self._closed()
+        text = tail.decode('utf-8', 'replace')
+        if rc != 0 or 'completed successfully' not in text:
+            last = [l.strip() for l in re.split(r'[\r\n]+', text) if l.strip()][-1:] or ['no answer']
+            raise RuntimeError(f'the Wi-Fi update did not complete ({last[0][-160:]})')
+        self._log(f'Firmware sent in {time.time() - t0:.0f} s')
+        self._set(progress=100)
+
+    def _finish_wifi(self):
+        self._set(status='rebooting', progress=None)
+        host, port = self._state['host'], self._state.get('api_port') or API_PORT
+        start = time.time()
+        while time.time() - start < REBOOT_WAIT_S:
+            up = self._port_open(host, port)
+            self._closed()                      # the check itself opened and closed a connection
+            if up:
+                break
+            self._sleep(2)
+        else:
+            raise RuntimeError('the radio did not come back on Wi-Fi')
+        self._verify()
+
+    def _verify(self):
+        """The radio reports the new version; its settings are compared."""
         self._sleep(SETTLE_S)
         self._set(status='verifying')
         version = None
         for attempt in range(VERIFY_TRIES):
-            r = self._cli('--device-metadata')
+            r = self._cli('--device-metadata', timeout=60)
             m = re.search(r'firmware_version:\s*"?([0-9][\w.\-]*)', r.stdout or '')
+            if not m:
+                # Some firmware never answers the metadata request (2.7.21 on a
+                # Heltec V3); --info carries the version too, as MeshPulse reads it.
+                r = self._cli('--info', timeout=90)
+                m = re.search(r'"firmwareVersion":\s*"([0-9][\w.\-]*)"', r.stdout or '')
             if m:
                 version = m.group(1)
                 break
@@ -629,17 +840,19 @@ class FirmwareUpdate:
             raise RuntimeError(f'the radio reports {version}, not {self._state["to"]}')
         self._log(f'The radio runs {version}')
         changes = self._compare_settings()
+        self._gap()                            # on_flashed reads the radio with --info
         try:
             self._on_flashed(version)
         except Exception as e:
             print(f"[FWUPDATE] on_flashed: {e}")
-        uf2 = self._state.get('uf2')
-        if uf2:
+        self._closed()
+        image = self._state.get('image') or self._state.get('uf2')
+        if image:
             try:
-                os.remove(uf2)
+                os.remove(image)
             except OSError:
                 pass
-        self._set(status='done', ended=_now(), config_changes=changes, uf2=None)
+        self._set(status='done', ended=_now(), config_changes=changes, image=None, uf2=None)
 
     def _compare_settings(self):
         """How many settings lines differ from the saved ones (new firmware may
@@ -647,7 +860,7 @@ class FirmwareUpdate:
         before = self._state.get('backup_file')
         if not before:
             return None
-        r = self._cli('--export-config')
+        r = self._cli('--export-config', timeout=60)
         if r.returncode != 0 or 'config:' not in (r.stdout or ''):
             return None
         try:
@@ -667,12 +880,18 @@ class FirmwareUpdate:
         simply over. One that left the radio in its bootloader, cut short or
         failed, is finished from the checked image on disk."""
         stage = self._state.get('status')
-        recover = (stage == 'failed' and self._state.get('failed_stage') in ('dfu', 'writing', 'rebooting')
-                   and self._state.get('uf2') and os.path.exists(self._state['uf2']))
+        image = self._state.get('image') or self._state.get('uf2')     # 'uf2': state from 2.9.9
+        usb = self._state.get('path', 'usb') == 'usb'
+        recover = (usb and stage == 'failed' and self._state.get('failed_stage') in ('dfu', 'writing', 'rebooting')
+                   and image and os.path.exists(image))
         if not self.active and not recover:
             return
-        if self.active and stage not in RADIO_STAGES:
+        if self.active and stage not in RADIO_STAGES + ('uploading',):
             self._fail('MeshPulse restarted before the radio was touched')
+            return
+        if self.active and not usb:
+            # No bootloader drive to write again: say what happened, leave the radio alone.
+            self._fail('MeshPulse restarted during the Wi-Fi update')
             return
 
         def find_drive():
@@ -694,7 +913,7 @@ class FirmwareUpdate:
                 return                               # the radio is not in its bootloader: nothing to finish
             try:
                 if dev:
-                    with open(self._state['uf2'], 'rb') as f:
+                    with open(image, 'rb') as f:
                         data = f.read()
                     check_uf2(data)
                     self._log('The radio waits in its bootloader: writing the checked image again')

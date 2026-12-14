@@ -25,7 +25,7 @@ Real-time web-based visualization of Meshtastic mesh network nodes. Optimized fo
 - 🔗 **Direct connection lines** - See your real radio reach with SNR-colored lines from tracker to all hops=0 nodes
 - 🔥 **Heat map** - Visualize network density across the map
 - 📻 **Preset scan** - Listen on other LoRa presets for a few minutes each, see who uses them, and get the radio back exactly as it was (2.9.5+, with the Preset Scout plugin)
-- ⬆️ **Radio firmware updates** - See when newer stable Meshtastic firmware exists for your radio, and update nRF52 radios on USB with one button (2.9.9+, tested on the Seeed Wio Tracker L1)
+- ⬆️ **Radio firmware updates** - See when newer stable Meshtastic firmware exists for your radio, and update it with one button: nRF52 radios over USB (2.9.9+, tested on the Seeed Wio Tracker L1), ESP32 radios over Wi-Fi (2.9.10+, tested on the Heltec V3)
 
 ## Node Colors (Real Network State)
 
